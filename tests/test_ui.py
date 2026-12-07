@@ -28,7 +28,7 @@ def ok(answer="The fee is about 2 lakh. [1]"):
 
 def ask(at, text):
     at.text_input[0].set_value(text)
-    [b for b in at.button if b.label == "Search"][0].click()   # form submit button
+    [b for b in at.button if "Search" in b.label][0].click()   # form submit button
     return at.run()
 
 

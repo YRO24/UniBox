@@ -1,5 +1,6 @@
 import os
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from dotenv import load_dotenv
@@ -12,7 +13,7 @@ from pymongo.database import Database
 # LOAD ENVIRONMENT VARIABLES
 # ---------------------------------------------------------
 
-load_dotenv()
+load_dotenv(dotenv_path=Path(__file__).resolve().parents[1] / ".env")
 
 MONGODB_URI = os.getenv("MONGODB_URI")
 DB_NAME = os.getenv("MONGODB_DB_NAME", "unibox_rag")
@@ -105,6 +106,15 @@ def insert_documents(
         if "chunk_index" not in doc:
             continue
 
+        update_fields: Dict[str, Any] = {
+            "title": doc.get("title", ""),
+            "text": doc.get("text", ""),
+            "embedding": doc.get("embedding", []),
+            "updated_at": datetime.now(timezone.utc),
+        }
+        if doc.get("source_type"):
+            update_fields["source_type"] = doc["source_type"]
+
         operations.append(
             UpdateOne(
                 {
@@ -112,12 +122,7 @@ def insert_documents(
                     "chunk_index": doc["chunk_index"]
                 },
                 {
-                    "$set": {
-                        "title": doc.get("title", ""),
-                        "text": doc.get("text", ""),
-                        "embedding": doc.get("embedding", []),
-                        "updated_at": datetime.now(timezone.utc)
-                    }
+                    "$set": update_fields
                 },
                 upsert=True
             )

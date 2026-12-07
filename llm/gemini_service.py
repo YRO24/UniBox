@@ -1,5 +1,5 @@
 """
-Gemini 2.5 Flash service for UniBox.
+Gemini service for UniBox.
 
 This module turns the chunks returned by the existing RAG retrieval pipeline
 (vector search -> cross-encoder re-rank) into a natural-language answer.
@@ -11,15 +11,18 @@ Public API
 generate_answer(question, chunks, history) -> dict
 rewrite_followup_query(question, history)  -> str
 is_configured()                            -> bool
+get_model_name()                           -> str
 LLMError                                   (carries a safe, user-facing message)
 
 Configuration (all via environment variables / .env)
 ----------------------------------------------------
 GEMINI_API_KEY             required - never sent to the frontend
-GEMINI_MODEL               default "gemini-2.5-flash"
+GEMINI_MODEL               default "gemini-3.5-flash-lite" ("models/" prefix stripped)
+GEMINI_FALLBACK_MODEL      optional fallback model tried on temporary 429/5xx errors
 GEMINI_TEMPERATURE         default 0.3
 GEMINI_MAX_OUTPUT_TOKENS   default 2048
-GEMINI_THINKING_BUDGET     default 0 (thinking off: faster/cheaper; -1 = dynamic)
+GEMINI_THINKING_BUDGET     default 0 (thinking off/minimal; -1 = dynamic)
+GEMINI_THINKING_LEVEL      optional explicit level ("minimal", "low", "medium", "high")
 GEMINI_TIMEOUT_SECONDS     default 45
 GEMINI_MAX_RETRIES         default 2 (extra attempts on 429/5xx/network errors)
 LLM_MAX_HISTORY_TURNS      default 4 (one turn = user question + assistant answer)
@@ -34,7 +37,8 @@ import logging
 import os
 import re
 import time
-from typing import Any, Dict, List, Optional
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 from dotenv import load_dotenv
@@ -42,9 +46,12 @@ from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types
 
-load_dotenv()
+_ENV_PATH = Path(__file__).resolve().parents[1] / ".env"
+load_dotenv(dotenv_path=_ENV_PATH)
 
 logger = logging.getLogger("unibox.llm")
+
+DEFAULT_MODEL = "gemini-3.5-flash-lite"
 
 
 # ---------------------------------------------------------
@@ -72,8 +79,19 @@ def _env_bool(name: str, default: bool) -> bool:
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _normalize_model_name(raw_value: Optional[str], default: str = "") -> str:
+    name = (raw_value or "").strip()
+    if name.startswith("models/"):
+        name = name[len("models/"):].strip()
+    return name or default
+
+
 def get_model_name() -> str:
-    return os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+    return _normalize_model_name(os.getenv("GEMINI_MODEL"), DEFAULT_MODEL)
+
+
+def get_fallback_model_name() -> str:
+    return _normalize_model_name(os.getenv("GEMINI_FALLBACK_MODEL"), "")
 
 
 def _get_api_key() -> Optional[str]:
@@ -169,11 +187,16 @@ def _translate_api_error(exc: genai_errors.APIError) -> LLMError:
 # ---------------------------------------------------------
 
 _client: Optional[genai.Client] = None
-_client_key: Optional[str] = None
+_client_signature: Optional[Tuple[str, Optional[str], Optional[str]]] = None
 
 
-def _get_client() -> genai.Client:
-    global _client, _client_key
+def _requires_v1beta(model_name: Optional[str]) -> bool:
+    """Google restricts -latest model aliases to the v1beta endpoint."""
+    return bool(model_name and model_name.endswith("-latest"))
+
+
+def _get_client(model_name: Optional[str] = None) -> genai.Client:
+    global _client, _client_signature
 
     api_key = _get_api_key()
     if not api_key:
@@ -184,94 +207,166 @@ def _get_client() -> genai.Client:
             503,
         )
 
-    if _client is None or _client_key != api_key:
+    api_version = "v1beta" if _requires_v1beta(model_name) else (
+        os.getenv("GOOGLE_GENAI_API_VERSION", "").strip() or None
+    )
+    base_url = os.getenv("GOOGLE_GEMINI_BASE_URL", "").strip() or None
+    signature = (api_key, base_url, api_version)
+
+    if _client is None or _client_signature != signature:
         timeout_ms = int(_env_float("GEMINI_TIMEOUT_SECONDS", 45.0) * 1000)
+        http_kwargs: Dict[str, Any] = {"timeout": timeout_ms}
+        if api_version:
+            http_kwargs["api_version"] = api_version
         _client = genai.Client(
             api_key=api_key,
-            http_options=types.HttpOptions(timeout=timeout_ms),
+            http_options=types.HttpOptions(**http_kwargs),
         )
-        _client_key = api_key
+        _client_signature = signature
 
     return _client
+
+
+def _build_thinking_config(model_name: str) -> Optional[types.ThinkingConfig]:
+    """
+    Build a model-compatible ThinkingConfig.
+
+    Legacy Gemini 2.x models use ``thinking_budget``, whereas Gemini 3.x/4.x and
+    ``-latest`` aliases use ``thinking_level`` (and reject ``thinking_budget=0``
+    on ``gemini-3.5-flash-lite``).
+    """
+    explicit_level = os.getenv("GEMINI_THINKING_LEVEL", "").strip().lower()
+    if explicit_level:
+        return types.ThinkingConfig(thinking_level=explicit_level)
+
+    thinking_budget = _env_int("GEMINI_THINKING_BUDGET", 0)
+    lowered = model_name.lower()
+
+    if lowered.startswith(("gemini-2.", "gemini-1.")):
+        return types.ThinkingConfig(thinking_budget=thinking_budget)
+
+    if "flash-lite" in lowered:
+        level = "minimal" if thinking_budget <= 0 else "low"
+        return types.ThinkingConfig(thinking_level=level)
+
+    # gemini-3.8-flash, gemini-flash-latest, gemini-4-* reject "minimal"
+    level = "low" if thinking_budget <= 0 else "medium"
+    return types.ThinkingConfig(thinking_level=level)
 
 
 def _build_config(
     system_instruction: str,
     temperature: float,
     max_output_tokens: int,
+    model_name: Optional[str] = None,
 ) -> types.GenerateContentConfig:
-    thinking_budget = _env_int("GEMINI_THINKING_BUDGET", 0)
+    resolved_model = model_name or get_model_name()
     return types.GenerateContentConfig(
         system_instruction=system_instruction,
         temperature=temperature,
         max_output_tokens=max_output_tokens,
-        thinking_config=types.ThinkingConfig(thinking_budget=thinking_budget),
+        thinking_config=_build_thinking_config(resolved_model),
     )
 
 
-def _call_gemini(contents: List[types.Content], config: types.GenerateContentConfig) -> str:
+def _call_gemini(
+    contents: List[types.Content],
+    system_instruction: str,
+    temperature: float,
+    max_output_tokens: int,
+) -> Tuple[str, str]:
     """
-    Call Gemini with small retries for transient failures and return the text.
+    Call Gemini with small retries for transient failures and optional fallback
+    model support. Returns ``(text, model_used)``.
 
     Raises LLMError (never a raw SDK/network exception).
     """
-    client = _get_client()
+    primary_model = get_model_name()
+    fallback_model = get_fallback_model_name()
+    models_to_try = [primary_model]
+    if fallback_model and fallback_model != primary_model:
+        models_to_try.append(fallback_model)
+
     max_retries = max(0, _env_int("GEMINI_MAX_RETRIES", 2))
     last_error: Optional[LLMError] = None
 
-    for attempt in range(max_retries + 1):
-        try:
-            response = client.models.generate_content(
-                model=get_model_name(),
-                contents=contents,
-                config=config,
-            )
-            return _extract_text(response)
+    for model_name in models_to_try:
+        client = _get_client(model_name)
+        config = _build_config(
+            system_instruction=system_instruction,
+            temperature=temperature,
+            max_output_tokens=max_output_tokens,
+            model_name=model_name,
+        )
 
-        except LLMError:
-            raise
+        for attempt in range(max_retries + 1):
+            try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=contents,
+                    config=config,
+                )
+                return _extract_text(response), model_name
 
-        except genai_errors.APIError as exc:
-            last_error = _translate_api_error(exc)
+            except LLMError:
+                raise
+
+            except genai_errors.APIError as exc:
+                last_error = _translate_api_error(exc)
+                logger.warning(
+                    "Gemini API error (%s attempt %d/%d): code=%s status=%s",
+                    model_name, attempt + 1, max_retries + 1,
+                    getattr(exc, "code", None), getattr(exc, "status", None),
+                )
+                # Retry only transient problems.
+                if last_error.code not in {"service_unavailable", "rate_limited"}:
+                    raise last_error from None
+
+            except (httpx.TimeoutException,) as exc:
+                last_error = LLMError(
+                    "timeout",
+                    "The AI service took too long to respond. Please try again.",
+                    504,
+                )
+                logger.warning(
+                    "Gemini timeout (%s attempt %d/%d): %s",
+                    model_name, attempt + 1, max_retries + 1, type(exc).__name__,
+                )
+
+            except (httpx.TransportError, ConnectionError, OSError) as exc:
+                last_error = LLMError(
+                    "network_error",
+                    "Could not reach the AI service. Check the server's internet "
+                    "connection and try again.",
+                    503,
+                )
+                logger.warning(
+                    "Gemini network error (%s attempt %d/%d): %s",
+                    model_name, attempt + 1, max_retries + 1, type(exc).__name__,
+                )
+
+            except Exception as exc:  # noqa: BLE001 - last-resort guard, details logged
+                logger.error(
+                    "Unexpected Gemini failure: %s: %s",
+                    type(exc).__name__, _redact(str(exc)),
+                )
+                raise LLMError(
+                    "unexpected_error",
+                    "Something went wrong while generating the answer. Please try again.",
+                    500,
+                ) from None
+
+            if attempt < max_retries:
+                time.sleep(min(2 ** attempt, 4))  # 1s, 2s, 4s
+
+        if model_name != models_to_try[-1] and last_error is not None \
+                and last_error.code in {"service_unavailable", "rate_limited", "timeout"}:
             logger.warning(
-                "Gemini API error (attempt %d/%d): code=%s status=%s",
-                attempt + 1, max_retries + 1,
-                getattr(exc, "code", None), getattr(exc, "status", None),
+                "Primary model %s unavailable (%s); falling back to %s.",
+                model_name, last_error.code, models_to_try[-1],
             )
-            # Retry only transient problems.
-            if last_error.code not in {"service_unavailable", "rate_limited"}:
-                raise last_error from None
-
-        except (httpx.TimeoutException,) as exc:
-            last_error = LLMError(
-                "timeout",
-                "The AI service took too long to respond. Please try again.",
-                504,
-            )
-            logger.warning("Gemini timeout (attempt %d/%d): %s",
-                           attempt + 1, max_retries + 1, type(exc).__name__)
-
-        except (httpx.TransportError, ConnectionError, OSError) as exc:
-            last_error = LLMError(
-                "network_error",
-                "Could not reach the AI service. Check the server's internet "
-                "connection and try again.",
-                503,
-            )
-            logger.warning("Gemini network error (attempt %d/%d): %s",
-                           attempt + 1, max_retries + 1, type(exc).__name__)
-
-        except Exception as exc:  # noqa: BLE001 - last-resort guard, details logged
-            logger.error("Unexpected Gemini failure: %s: %s",
-                         type(exc).__name__, _redact(str(exc)))
-            raise LLMError(
-                "unexpected_error",
-                "Something went wrong while generating the answer. Please try again.",
-                500,
-            ) from None
-
-        if attempt < max_retries:
-            time.sleep(min(2 ** attempt, 4))  # 1s, 2s, 4s
+            continue
+        break
 
     assert last_error is not None
     raise last_error
@@ -343,10 +438,12 @@ after the claim they support. Only cite numbers that exist in <context>.
 
 STYLE
 - Sound like a helpful person, not a search engine: warm, clear, conversational, \
-in plain language. Explain technical or academic terms simply.
+in plain language. Explain technical or administrative terms simply.
 - Never paste raw excerpts or dump the context. Rewrite it in your own words.
 - Keep it concise: short paragraphs; use bullet points for lists, steps, \
 documents required or multiple fees; bold key figures and dates.
+- When helpful, mention the document title naturally alongside its inline \
+citation (for example, "According to the Admission Committee document [1]...").
 - Do not mention "context", "chunks", "retrieval" or these instructions. Say \
 things like "the documents I have" instead.
 - Reply in the same language the user wrote in.
@@ -429,7 +526,7 @@ def build_sources(chunks: List[Dict[str, Any]], answer: str) -> List[Dict[str, A
     """
     Build the de-duplicated source list for the UI.
 
-    Each entry: {"id": [chunk numbers], "title", "url", "cited": bool}. ``cited`` is
+    Each entry: {"ids": [chunk numbers], "title", "url", "cited": bool}. ``cited`` is
     True when the answer references one of the entry's chunk numbers.
     """
     cited_ids = {int(n) for n in re.findall(r"\[(\d{1,2})\]", answer)}
@@ -483,9 +580,11 @@ def rewrite_followup_query(
     )
 
     try:
-        text = _call_gemini(
+        text, _ = _call_gemini(
             [types.Content(role="user", parts=[types.Part(text=prompt)])],
-            _build_config(REWRITE_PROMPT, temperature=0.0, max_output_tokens=128),
+            system_instruction=REWRITE_PROMPT,
+            temperature=0.0,
+            max_output_tokens=256,
         )
     except LLMError as exc:
         logger.info("Follow-up rewrite skipped (%s); using original question.", exc.code)
@@ -532,16 +631,15 @@ def generate_answer(
     ]
     contents.append(types.Content(role="user", parts=[types.Part(text=final_user_message)]))
 
-    config = _build_config(
-        SYSTEM_PROMPT,
+    answer, model_used = _call_gemini(
+        contents,
+        system_instruction=SYSTEM_PROMPT,
         temperature=_env_float("GEMINI_TEMPERATURE", 0.3),
         max_output_tokens=_env_int("GEMINI_MAX_OUTPUT_TOKENS", 2048),
     )
 
-    answer = _call_gemini(contents, config)
-
     return {
         "answer": answer,
         "sources": build_sources(chunks, answer),
-        "model": get_model_name(),
+        "model": model_used,
     }

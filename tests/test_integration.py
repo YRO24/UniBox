@@ -26,6 +26,9 @@ def server():
 def api(server, monkeypatch):
     monkeypatch.setenv("GOOGLE_GEMINI_BASE_URL", server)
     monkeypatch.setenv("GEMINI_API_KEY", "test-dummy-key-not-real")
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-2.5-flash")
+    monkeypatch.delenv("GEMINI_FALLBACK_MODEL", raising=False)
+    monkeypatch.delenv("GEMINI_THINKING_LEVEL", raising=False)
     monkeypatch.setenv("GEMINI_MAX_RETRIES", "1")
     fg.State.mode = "ok"
     fg.State.requests = []
@@ -34,6 +37,7 @@ def api(server, monkeypatch):
     fg.State.calls = 0
     import llm.gemini_service as gs
     gs._client = None
+    gs._client_signature = None
     monkeypatch.setattr(time, "sleep", lambda s: None)
     import api.main as m
     monkeypatch.setattr(m, "vector_search", lambda **kw: [dict(c) for c in CHUNKS])
@@ -234,3 +238,76 @@ def test_feedback_roundtrip_matches_frontend_payload(api):
 def test_health(api):
     d = api.get("/health").json()
     assert d == {"api": "ok", "mongodb": "connected", "gemini": "configured"}
+
+
+# ---------- model normalization, -latest support, fallback, source_type ----------
+
+def test_strips_models_prefix_and_uses_thinking_level_for_3_5_flash_lite(api, monkeypatch):
+    monkeypatch.setenv("GEMINI_MODEL", "models/gemini-3.5-flash-lite")
+    r = api.post("/search", json={"query": "tuition fee", "limit": 2, "generate_answer": True})
+    assert r.status_code == 200
+    d = r.json()
+    assert d["model"] == "gemini-3.5-flash-lite"
+    req = fg.State.requests[-1]
+    assert req["path"].endswith("models/gemini-3.5-flash-lite:generateContent")
+    tc = req["body"]["generationConfig"]["thinkingConfig"]
+    assert tc.get("thinkingLevel", tc.get("thinking_level")) == "MINIMAL"
+    assert "thinkingBudget" not in tc and "thinking_budget" not in tc
+
+
+def test_supports_gemini_flash_latest_on_v1beta(api, monkeypatch):
+    monkeypatch.setenv("GEMINI_MODEL", "models/gemini-flash-latest")
+    r = api.post("/search", json={"query": "tuition fee", "limit": 2, "generate_answer": True})
+    assert r.status_code == 200
+    d = r.json()
+    assert d["model"] == "gemini-flash-latest"
+    req = fg.State.requests[-1]
+    assert req["path"].startswith("/v1beta/")
+    assert req["path"].endswith("models/gemini-flash-latest:generateContent")
+    tc = req["body"]["generationConfig"]["thinkingConfig"]
+    assert tc.get("thinkingLevel", tc.get("thinking_level")) == "LOW"
+
+
+def test_fallback_model_used_when_primary_unavailable(api, monkeypatch):
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-3.8-flash")
+    monkeypatch.setenv("GEMINI_FALLBACK_MODEL", "models/gemini-3.5-flash-lite")
+    monkeypatch.setenv("GEMINI_MAX_RETRIES", "0")
+    fg.State.fail_first_n = 1
+    r = api.post("/search", json={"query": "tuition fee", "limit": 2, "generate_answer": True})
+    assert r.status_code == 200
+    d = r.json()
+    assert d["answer"] == "FAKE ANSWER [1]"
+    assert d["model"] == "gemini-3.5-flash-lite"
+    assert len(fg.State.requests) == 2
+    assert fg.State.requests[0]["path"].endswith("models/gemini-3.8-flash:generateContent")
+    assert fg.State.requests[1]["path"].endswith("models/gemini-3.5-flash-lite:generateContent")
+
+
+def test_mongo_insert_documents_persists_source_type(monkeypatch):
+    import database.mongo_client as mc
+
+    captured = {}
+
+    class FakeBulkResult:
+        upserted_count = 1
+        modified_count = 0
+
+    class FakeCollection:
+        def bulk_write(self, ops, ordered=False):
+            captured["ops"] = ops
+            return FakeBulkResult()
+
+    monkeypatch.setattr(mc, "get_collection", lambda *a, **k: FakeCollection())
+    res = mc.insert_documents([
+        {
+            "url": "https://kjsce.somaiya.edu/en/admission/btech",
+            "title": "Admissions",
+            "text": "Tuition fee info",
+            "chunk_index": 0,
+            "source_type": "html",
+            "embedding": [0.1] * 384,
+        }
+    ])
+    assert res == {"inserted": 1, "updated": 0}
+    update_doc = captured["ops"][0]._doc["$set"]
+    assert update_doc["source_type"] == "html"
