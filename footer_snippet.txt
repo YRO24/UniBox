@@ -1,0 +1,30 @@
+<footer id="brandfooter" class="d-flex-column text-center brandfooter">
+        <div class="rightftpatch">
+            <div class="container text-left " id="footercollapse">
+
+                <div class="row">
+                    <div class="col-md-12">
+                        <div class="ft-logo text-center d-md-none">
+                            <img src="https://www.somaiya.edu.in/assets/default_asset/img/somiaya-vidyavihar-logo.svg" alt="" class="mobftlogo">
+                        </div>
+                    </div>
+                </div>
+                <div class="row">
+
+                    <div class="col  mx-auto shfooter">
+                        <h5 class="ft-heading d-none d-md-block">Student Help</h5>
+                        <div class="d-md-none title"
+                            data-parent="footercollapse">
+                            <div class="mt-3 ft-heading">Student Help
+                                <div class="float-right navbar-toggler">
+                                    <i class="fa fa-angle-down"></i>
+                                    <i class="fa fa-angle-up"></i>
+                                </div>
+                            </div>
+                        </div>
+                        <ul class="list-unstyled collapse" id="studenthelp">
+                            <li><a href="https://www.somaiya.edu.in/en/programme-finder/">Programmes</a></li>
+                            <li><a role="link" href="http://opac.somaiya.edu/" target="_blank" aria-label="Libraries open a new window">Libraries</a></li>
+                            <li><a href="https://www.somaiya.edu.in/en/meritlist/">Merit List</a></li>
+                            <li><a href="https://scholarships.somaiya.edu/" target="_blank" role="link" aria-label="Scholarships opens a new window">Scholarships</a></li>
+                            <li><a href="https://alumni.somaiya.edu/" role="link" rel="noreferrer" target="_blank" aria-label="Alumni Portal open a new window">Alumni P
