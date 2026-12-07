@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from dotenv import load_dotenv
-from pymongo import MongoClient, UpdateOne
+from pymongo import DeleteMany, MongoClient, UpdateOne
 from pymongo.collection import Collection
 from pymongo.database import Database
 
@@ -97,6 +97,7 @@ def insert_documents(
     col = get_collection()
 
     operations = []
+    max_chunk_by_url: Dict[str, int] = {}
 
     for doc in docs:
 
@@ -105,6 +106,11 @@ def insert_documents(
 
         if "chunk_index" not in doc:
             continue
+
+        url = doc["url"]
+        chunk_index = int(doc["chunk_index"])
+        if url not in max_chunk_by_url or chunk_index > max_chunk_by_url[url]:
+            max_chunk_by_url[url] = chunk_index
 
         update_fields: Dict[str, Any] = {
             "title": doc.get("title", ""),
@@ -118,8 +124,8 @@ def insert_documents(
         operations.append(
             UpdateOne(
                 {
-                    "url": doc["url"],
-                    "chunk_index": doc["chunk_index"]
+                    "url": url,
+                    "chunk_index": chunk_index
                 },
                 {
                     "$set": update_fields
@@ -133,6 +139,17 @@ def insert_documents(
             "inserted": 0,
             "updated": 0
         }
+
+    # Remove leftover ghost chunks when a re-crawled document shrinks.
+    for url, max_idx in max_chunk_by_url.items():
+        operations.append(
+            DeleteMany(
+                {
+                    "url": url,
+                    "chunk_index": {"$gte": max_idx + 1},
+                }
+            )
+        )
 
     result = col.bulk_write(
         operations,

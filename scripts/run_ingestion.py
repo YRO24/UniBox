@@ -2,10 +2,13 @@
 UniBox Hybrid Ingestion Pipeline.
 
 Orchestrates the full ingestion workflow from a single JSON seed registry
-(``data/seed_sources.json``) that specifies three source types:
+(``data/seed_sources.json``) plus automatic linked-PDF discovery:
 
 ``url``
-    Web pages crawled via ``crawl4ai`` (HTML → markdown → chunks).
+    Web pages crawled via ``crawl4ai`` (HTML -> markdown -> chunks). Linked
+    ``.pdf`` URLs across ``*.somaiya.edu`` discovered during crawling are
+    extracted, deduplicated against ``seed_sources.json``, and ingested as
+    ``source_type="pdf"`` up to ``--max-discovered-pdfs``.
 ``pdf_url``
     Remote PDFs downloaded and extracted via :mod:`ingestion.pdf_loader`.
 ``pdf_file``
@@ -13,23 +16,7 @@ Orchestrates the full ingestion workflow from a single JSON seed registry
 
 All extracted text is routed through :func:`ingestion.chunker.chunk_text`
 with an explicit semantic ``title`` so embeddings are context-aware, then
-upserted into MongoDB Atlas in configurable batch sizes.
-
-Usage::
-
-    # Run from the repository root
-    python scripts/run_ingestion.py
-
-    # Dry-run (crawl + chunk + embed, but skip MongoDB writes)
-    python scripts/run_ingestion.py --dry-run
-
-    # Filter to a subset of tags defined in seed_sources.json
-    python scripts/run_ingestion.py --tags kjsce fees
-
-Exit codes
-----------
-0  — pipeline completed (even if some individual sources failed; see summary).
-1  — fatal error (registry missing, env vars absent, etc.).
+upserted into MongoDB Atlas in document-aligned batches.
 """
 
 import argparse
@@ -50,9 +37,9 @@ if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
 from ingestion.chunker import chunk_text
-from ingestion.crawler import crawl_urls
+from ingestion.crawler import crawl_urls, normalize_url
 from ingestion.embedder import generate_embeddings
-from ingestion.pdf_loader import load_pdf_text
+from ingestion.pdf_loader import PdfTooLargeError, load_pdf_text
 from database.mongo_client import insert_documents
 
 # ---------------------------------------------------------------------------
@@ -70,6 +57,7 @@ logger = logging.getLogger("unibox.ingestion")
 # ---------------------------------------------------------------------------
 _SEED_REGISTRY_PATH: Path = _PROJECT_ROOT / "data" / "seed_sources.json"
 _MONGO_BATCH_SIZE: int = 100
+_DEFAULT_MAX_DISCOVERED_PDFS: int = 40
 
 
 # ---------------------------------------------------------------------------
@@ -82,21 +70,6 @@ def load_seed_registry(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """
     Parse ``data/seed_sources.json`` and return filtered HTML and PDF sources.
-
-    Args:
-        registry_path:
-            Absolute path to the JSON seed registry.
-        filter_tags:
-            When provided, only entries whose ``tags`` list contains *at least
-            one* of the supplied tags are included.  ``None`` means no filter.
-
-    Returns:
-        A tuple ``(html_sources, pdf_sources)`` — each is a list of entry dicts
-        whose ``active`` flag is ``true`` (and whose tags match the filter).
-
-    Raises:
-        FileNotFoundError: If the registry file does not exist.
-        json.JSONDecodeError: If the file is not valid JSON.
     """
     if not registry_path.exists():
         raise FileNotFoundError(
@@ -117,7 +90,6 @@ def load_seed_registry(
     html_sources: list[dict[str, Any]] = []
     pdf_sources: list[dict[str, Any]] = []
 
-    # Support root "sources" list schema
     if "sources" in data and isinstance(data["sources"], list):
         for item in data["sources"]:
             if not _keep(item):
@@ -139,7 +111,6 @@ def load_seed_registry(
                     "active": item.get("active", True),
                 })
 
-    # Also support categorized keys "html_sources" and "pdf_sources"
     if "html_sources" in data:
         html_sources.extend([e for e in data.get("html_sources", []) if _keep(e)])
     if "pdf_sources" in data:
@@ -161,14 +132,6 @@ class IngestableDocument:
     """
     Lightweight value object representing a single extracted document
     before chunking.
-
-    Attributes:
-        url:     Canonical identifier (file path or page URL) used as the
-                 deduplication key in MongoDB alongside ``chunk_index``.
-        title:   Semantic title passed to ``chunk_text(title=...)`` so every
-                 chunk embedding is context-anchored.
-        content: Raw extracted text.
-        source_type: ``"html"`` or ``"pdf"`` — recorded for diagnostics.
     """
 
     __slots__ = ("url", "title", "content", "source_type")
@@ -193,44 +156,35 @@ class IngestableDocument:
 
 
 # ---------------------------------------------------------------------------
-# HTML ingestion (crawl4ai)
+# HTML ingestion (crawl4ai) + linked-PDF discovery
 # ---------------------------------------------------------------------------
 
 async def collect_html_documents(
     html_sources: list[dict[str, Any]],
-) -> list[IngestableDocument]:
+) -> tuple[list[IngestableDocument], list[dict[str, Any]]]:
     """
-    Crawl all active HTML seed URLs and return :class:`IngestableDocument` objects.
-
-    The seed titles from the registry are preferred over page ``<title>`` tags
-    because registry titles are curated for semantic clarity.  If the registry
-    title is empty, the crawled page metadata title is used instead.
-
-    Args:
-        html_sources: Active ``url`` entries from the seed registry.
-
-    Returns:
-        Flat list of :class:`IngestableDocument` for every successfully
-        crawled page (including pages discovered via BFS depth crawl).
+    Crawl active HTML seed URLs and return ``(html_docs, discovered_pdfs)``.
     """
     if not html_sources:
-        return []
+        return [], []
 
     seed_urls: list[str] = [entry["source"] for entry in html_sources]
-
-    # Build a lookup: seed_url → registry title for title enrichment.
     seed_title_map: dict[str, str] = {
-        entry["source"]: entry.get("title", "") for entry in html_sources
+        normalize_url(entry["source"]): entry.get("title", "")
+        for entry in html_sources
+        if entry.get("source")
     }
 
     logger.info("[HTML] Starting crawl of %d seed URL(s).", len(seed_urls))
-    crawled_pages = await crawl_urls(seed_urls)
-    logger.info("[HTML] Crawl complete — %d page(s) retrieved.", len(crawled_pages))
+    crawled_pages, raw_discovered_pdfs = await crawl_urls(seed_urls)
+    logger.info(
+        "[HTML] Crawl complete — %d page(s) retrieved, %d PDF link(s) discovered.",
+        len(crawled_pages),
+        len(raw_discovered_pdfs),
+    )
 
     documents: list[IngestableDocument] = []
     for page in crawled_pages:
-        # Prefer the crawled page's own title (more specific for deep pages),
-        # but fall back to the registry title for the seed URL itself.
         page_title: str = page.get("title", "").strip()
         if not page_title:
             page_title = seed_title_map.get(page["url"], page["url"])
@@ -249,7 +203,50 @@ async def collect_html_documents(
             )
         )
 
-    return documents
+    discovered_pdf_entries: list[dict[str, Any]] = [
+        {
+            "source": pdf["url"],
+            "title": pdf.get("title", ""),
+            "type": "pdf_url",
+            "source_page": pdf.get("source_page", ""),
+        }
+        for pdf in raw_discovered_pdfs
+        if pdf.get("url")
+    ]
+
+    return documents, discovered_pdf_entries
+
+
+def deduplicate_discovered_pdfs(
+    discovered_pdfs: list[dict[str, Any]],
+    seed_pdf_sources: list[dict[str, Any]],
+    max_discovered_pdfs: int = _DEFAULT_MAX_DISCOVERED_PDFS,
+) -> list[dict[str, Any]]:
+    """
+    Remove discovered PDF URLs already declared in ``seed_sources.json`` (or
+    repeated across crawled pages) and enforce *max_discovered_pdfs*.
+    """
+    seed_urls: set[str] = set()
+    for entry in seed_pdf_sources:
+        raw = entry.get("source") or entry.get("path") or entry.get("url", "")
+        if entry.get("type") == "pdf_url" or raw.startswith(("http://", "https://")):
+            norm = normalize_url(raw)
+            if norm:
+                seed_urls.add(norm)
+
+    unique_discovered: list[dict[str, Any]] = []
+    seen: set[str] = set(seed_urls)
+
+    for entry in discovered_pdfs:
+        norm = normalize_url(entry.get("source", ""))
+        if not norm or norm in seen:
+            continue
+        seen.add(norm)
+        unique_discovered.append({**entry, "source": norm})
+        if max_discovered_pdfs >= 0 and len(unique_discovered) >= max_discovered_pdfs:
+            break
+
+    return unique_discovered
 
 
 # ---------------------------------------------------------------------------
@@ -258,20 +255,20 @@ async def collect_html_documents(
 
 def collect_pdf_documents(
     pdf_sources: list[dict[str, Any]],
+    stats: dict[str, int] | None = None,
 ) -> list[IngestableDocument]:
     """
-    Extract text from all active PDF sources (local files and remote URLs).
+    Extract clean text from PDF sources (local files and remote URLs).
 
-    Each source is processed independently; failures are logged and skipped
-    rather than aborting the entire pipeline.
-
-    Args:
-        pdf_sources: Active ``pdf_url`` and ``pdf_file`` entries from the
-                     seed registry.
-
-    Returns:
-        List of :class:`IngestableDocument` for each successfully extracted PDF.
+    Populates *stats* (when supplied) with counts for ``extracted``,
+    ``skipped_scanned``, ``skipped_oversized``, and ``failed``.
     """
+    if stats is not None:
+        stats.setdefault("extracted", 0)
+        stats.setdefault("skipped_scanned", 0)
+        stats.setdefault("skipped_oversized", 0)
+        stats.setdefault("failed", 0)
+
     if not pdf_sources:
         return []
 
@@ -282,44 +279,52 @@ def collect_pdf_documents(
         title: str = entry.get("title") or entry.get("description", source)
         source_type: str = entry.get("type", "pdf_file" if "path" in entry else "pdf_url")
 
-        # Enrich generic descriptions into semantic titles
         if title == "Authoritative local document" or not title:
             clean_name = Path(source).stem.replace("-", " ").replace("_", " ").title()
             title = f"{clean_name} — Authoritative local document"
 
-        # Resolve local paths relative to the project root.
         resolved_source: str = source
         if source_type == "pdf_file":
             local_path = _PROJECT_ROOT / source
             if not local_path.exists():
-                logger.warning(
-                    "[PDF] Local file not found, skipping: %s",
-                    local_path,
-                )
+                logger.warning("[PDF] Local file not found, skipping: %s", local_path)
+                if stats is not None:
+                    stats["failed"] += 1
                 continue
             resolved_source = str(local_path)
 
         logger.info("[PDF] Loading: %s", resolved_source)
         try:
             text = load_pdf_text(resolved_source)
+        except PdfTooLargeError as exc:
+            logger.warning("[PDF] Oversized PDF skipped: %s", exc)
+            if stats is not None:
+                stats["skipped_oversized"] += 1
+            continue
         except FileNotFoundError:
             logger.warning("[PDF] File not found — skipping: %s", resolved_source)
+            if stats is not None:
+                stats["failed"] += 1
             continue
         except Exception as exc:
-            logger.error(
-                "[PDF] Failed to load %r: %s — skipping.", resolved_source, exc
-            )
+            logger.error("[PDF] Failed to load %r: %s — skipping.", resolved_source, exc)
+            if stats is not None:
+                stats["failed"] += 1
             continue
 
         if not text.strip():
-            logger.warning("[PDF] No text extracted from %r — skipping.", resolved_source)
+            logger.info("[PDF] Scanned or insufficient clean text in %r — skipping.", resolved_source)
+            if stats is not None:
+                stats["skipped_scanned"] += 1
             continue
 
         logger.info(
-            "[PDF] Extracted %d characters from %r.",
+            "[PDF] Extracted %d clean characters from %r.",
             len(text),
             resolved_source,
         )
+        if stats is not None:
+            stats["extracted"] += 1
         documents.append(
             IngestableDocument(
                 url=resolved_source,
@@ -333,7 +338,7 @@ def collect_pdf_documents(
 
 
 # ---------------------------------------------------------------------------
-# Chunking → embedding → MongoDB upsert
+# Chunking -> embedding -> MongoDB upsert
 # ---------------------------------------------------------------------------
 
 def chunk_and_embed(
@@ -343,23 +348,8 @@ def chunk_and_embed(
     """
     Convert raw documents into embedded MongoDB chunks and upsert them.
 
-    For every document:
-    1. ``chunk_text(text, title)`` splits the content into overlapping
-       token-window chunks prefixed with ``"Title: {title} | Content: "``.
-    2. ``generate_embeddings(chunks)`` produces 384-dim all-MiniLM vectors.
-    3. Chunks are collected into batches of :data:`_MONGO_BATCH_SIZE` and
-       upserted via ``insert_documents``.
-
-    When *dry_run* is ``True``, steps 1–2 run normally but step 3 is skipped,
-    allowing pipeline validation without touching the database.
-
-    Args:
-        documents: Flat list of :class:`IngestableDocument` to process.
-        dry_run:   Skip MongoDB writes when ``True``.
-
-    Returns:
-        Summary dict with keys ``"total_chunks"``, ``"inserted"``,
-        ``"updated"``, ``"failed_docs"``.
+    Flushes batches only at document boundaries so ``insert_documents`` always
+    sees every chunk ``0..N-1`` of a document together for stale-chunk cleanup.
     """
     mongo_batch: list[dict[str, Any]] = []
     total_chunks = 0
@@ -422,14 +412,12 @@ def chunk_and_embed(
             )
             total_chunks += 1
 
-            # Flush batch when it reaches the configured size
-            if len(mongo_batch) >= _MONGO_BATCH_SIZE:
-                inserted, updated = _flush_batch(mongo_batch, dry_run)
-                total_inserted += inserted
-                total_updated += updated
-                mongo_batch.clear()
+        if len(mongo_batch) >= _MONGO_BATCH_SIZE:
+            inserted, updated = _flush_batch(mongo_batch, dry_run)
+            total_inserted += inserted
+            total_updated += updated
+            mongo_batch.clear()
 
-    # Flush any remaining partial batch
     if mongo_batch:
         inserted, updated = _flush_batch(mongo_batch, dry_run)
         total_inserted += inserted
@@ -447,16 +435,6 @@ def _flush_batch(
     batch: list[dict[str, Any]],
     dry_run: bool,
 ) -> tuple[int, int]:
-    """
-    Upsert a single batch of chunk documents to MongoDB Atlas.
-
-    Args:
-        batch:   List of ready-to-upsert chunk dicts.
-        dry_run: When ``True`` log intent but skip the actual write.
-
-    Returns:
-        ``(inserted_count, updated_count)`` from the bulk-write result.
-    """
     if dry_run:
         logger.info("[MONGO] DRY-RUN — would upsert %d chunk(s).", len(batch))
         return 0, 0
@@ -480,7 +458,6 @@ def _flush_batch(
 # ---------------------------------------------------------------------------
 
 def _parse_args() -> argparse.Namespace:
-    """Parse command-line arguments."""
     parser = argparse.ArgumentParser(
         description="UniBox Hybrid Ingestion Pipeline",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -499,7 +476,7 @@ def _parse_args() -> argparse.Namespace:
         default=None,
         help=(
             "Only process seed sources whose 'tags' list contains at least "
-            "one of these values.  Omit to process all active sources."
+            "one of these values. Omit to process all active sources."
         ),
     )
     parser.add_argument(
@@ -514,6 +491,15 @@ def _parse_args() -> argparse.Namespace:
         default=False,
         help="Skip PDF sources (useful when testing HTML-only ingestion).",
     )
+    parser.add_argument(
+        "--max-discovered-pdfs",
+        type=int,
+        default=_DEFAULT_MAX_DISCOVERED_PDFS,
+        help=(
+            "Maximum number of linked PDFs discovered during HTML crawls to "
+            f"download and ingest (default: {_DEFAULT_MAX_DISCOVERED_PDFS})."
+        ),
+    )
     return parser.parse_args()
 
 
@@ -522,19 +508,8 @@ async def run_pipeline(
     filter_tags: list[str] | None = None,
     skip_html: bool = False,
     skip_pdf: bool = False,
+    max_discovered_pdfs: int = _DEFAULT_MAX_DISCOVERED_PDFS,
 ) -> int:
-    """
-    Orchestrate the full hybrid ingestion pipeline.
-
-    Args:
-        dry_run:      Skip MongoDB writes.
-        filter_tags:  Restrict processing to sources matching these tags.
-        skip_html:    Skip crawl4ai HTML sources.
-        skip_pdf:     Skip PDF sources.
-
-    Returns:
-        Exit code — ``0`` on success, ``1`` on fatal error.
-    """
     start_time = time.monotonic()
     banner = "=" * 64
 
@@ -546,9 +521,7 @@ async def run_pipeline(
         print(f"  Filtering by tags: {filter_tags}")
     print(banner)
 
-    # ------------------------------------------------------------------
     # STEP 1 — Load seed registry
-    # ------------------------------------------------------------------
     print("\n[1/4] Loading seed registry…")
     try:
         html_sources, pdf_sources = load_seed_registry(
@@ -569,24 +542,46 @@ async def run_pipeline(
         logger.warning("No active sources to process. Check seed_sources.json and tag filters.")
         return 0
 
-    # ------------------------------------------------------------------
-    # STEP 2 — Collect documents (HTML crawl + PDF extraction)
-    # ------------------------------------------------------------------
+    # STEP 2 — Collect documents (HTML crawl + linked-PDF discovery + seed PDFs)
     print("\n[2/4] Collecting documents…")
 
     all_documents: list[IngestableDocument] = []
+    crawled_html_count = 0
+    discovered_pdf_candidates: list[dict[str, Any]] = []
+    discovered_pdf_queued: list[dict[str, Any]] = []
+    seed_pdf_stats: dict[str, int] = {}
+    discovered_pdf_stats: dict[str, int] = {}
 
-    # HTML crawl (async)
     if html_sources:
-        html_docs = await collect_html_documents(html_sources)
-        print(f"       [HTML] {len(html_docs)} page(s) crawled.")
+        html_docs, discovered_pdf_candidates = await collect_html_documents(html_sources)
+        crawled_html_count = len(html_docs)
+        print(
+            f"       [HTML] {crawled_html_count} page(s) crawled; "
+            f"{len(discovered_pdf_candidates)} linked PDF(s) discovered."
+        )
         all_documents.extend(html_docs)
 
-    # PDF extraction (synchronous — I/O bound but not worth async complexity)
     if pdf_sources:
-        pdf_docs = collect_pdf_documents(pdf_sources)
-        print(f"       [PDF]  {len(pdf_docs)} PDF(s) extracted.")
-        all_documents.extend(pdf_docs)
+        seed_pdf_docs = collect_pdf_documents(pdf_sources, stats=seed_pdf_stats)
+        print(f"       [PDF]  {len(seed_pdf_docs)} seed PDF(s) extracted.")
+        all_documents.extend(seed_pdf_docs)
+
+    if not skip_pdf and discovered_pdf_candidates:
+        discovered_pdf_queued = deduplicate_discovered_pdfs(
+            discovered_pdf_candidates,
+            pdf_sources,
+            max_discovered_pdfs=max_discovered_pdfs,
+        )
+        print(
+            f"       [PDF]  Processing {len(discovered_pdf_queued)} discovered linked PDF(s) "
+            f"(cap={max_discovered_pdfs})."
+        )
+        discovered_pdf_docs = collect_pdf_documents(
+            discovered_pdf_queued,
+            stats=discovered_pdf_stats,
+        )
+        print(f"       [PDF]  {len(discovered_pdf_docs)} discovered PDF(s) extracted.")
+        all_documents.extend(discovered_pdf_docs)
 
     if not all_documents:
         logger.warning("No documents collected — nothing to ingest.")
@@ -594,23 +589,40 @@ async def run_pipeline(
 
     print(f"\n       Total documents: {len(all_documents)}")
 
-    # ------------------------------------------------------------------
     # STEP 3 — Chunk + embed + upsert
-    # ------------------------------------------------------------------
     print("\n[3/4] Chunking, embedding, and upserting…")
     summary = chunk_and_embed(all_documents, dry_run=dry_run)
 
-    # ------------------------------------------------------------------
+    total_scanned_skipped = (
+        seed_pdf_stats.get("skipped_scanned", 0)
+        + discovered_pdf_stats.get("skipped_scanned", 0)
+    )
+    total_oversized_skipped = (
+        seed_pdf_stats.get("skipped_oversized", 0)
+        + discovered_pdf_stats.get("skipped_oversized", 0)
+    )
+    total_pdf_failed = (
+        seed_pdf_stats.get("failed", 0)
+        + discovered_pdf_stats.get("failed", 0)
+    )
+
     # STEP 4 — Summary
-    # ------------------------------------------------------------------
     elapsed = time.monotonic() - start_time
     print(f"\n[4/4] INGESTION COMPLETE  ({elapsed:.1f}s)")
     print(banner)
-    print(f"  Documents processed : {len(all_documents)}")
-    print(f"  Total chunks        : {summary['total_chunks']}")
-    print(f"  New (inserted)      : {summary['inserted']}")
-    print(f"  Updated             : {summary['updated']}")
-    print(f"  Failed documents    : {summary['failed_docs']}")
+    print(f"  Crawled HTML pages     : {crawled_html_count}")
+    print(f"  Seed PDFs extracted    : {seed_pdf_stats.get('extracted', 0)}")
+    print(f"  Discovered PDFs (raw)  : {len(discovered_pdf_candidates)}")
+    print(f"  Discovered PDFs queued : {len(discovered_pdf_queued)}")
+    print(f"  Discovered PDFs ok     : {discovered_pdf_stats.get('extracted', 0)}")
+    print(f"  Skipped scanned PDFs   : {total_scanned_skipped}")
+    print(f"  Skipped oversized PDFs : {total_oversized_skipped}")
+    print(f"  Failed PDFs            : {total_pdf_failed}")
+    print(f"  Documents processed    : {len(all_documents)}")
+    print(f"  Total chunks           : {summary['total_chunks']}")
+    print(f"  New (inserted)         : {summary['inserted']}")
+    print(f"  Updated                : {summary['updated']}")
+    print(f"  Failed documents       : {summary['failed_docs']}")
     if dry_run:
         print("  *** DRY-RUN — no data was written to MongoDB ***")
     print(banner)
@@ -626,6 +638,7 @@ if __name__ == "__main__":
             filter_tags=args.tags,
             skip_html=args.skip_html,
             skip_pdf=args.skip_pdf,
+            max_discovered_pdfs=args.max_discovered_pdfs,
         )
     )
     sys.exit(exit_code)

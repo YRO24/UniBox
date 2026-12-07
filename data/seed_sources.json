@@ -3,37 +3,107 @@
     {
       "type": "url",
       "url": "https://kjsce.somaiya.edu/en/admission/btech",
-      "description": "Main Admission Page"
+      "description": "KJSSE B.Tech Admissions, Eligibility, and Fee Structure",
+      "tags": ["kjsce", "admissions", "btech", "fees"],
+      "active": true
     },
     {
       "type": "url",
-      "url": "https://kjsce.somaiya.edu/en/view-mandatory-disclosure",
-      "description": "Mandatory Disclosures"
+      "url": "https://kjsce.somaiya.edu/en/mandatory-disclosure/",
+      "description": "KJSSE Statutory Mandatory Disclosures",
+      "tags": ["kjsce", "mandatory_disclosure", "statutory", "faculty", "placements"],
+      "active": true
+    },
+    {
+      "type": "url",
+      "url": "https://www.somaiya.edu/en/mandatory-disclosure/",
+      "description": "Somaiya Vidyavihar University Mandatory Disclosures and Ordinances",
+      "tags": ["svu", "mandatory_disclosure", "statutory"],
+      "active": true
+    },
+    {
+      "type": "url",
+      "url": "https://kjsce.somaiya.edu/en/academic-programme/",
+      "description": "KJSSE Academic Programmes and Curriculum Overview",
+      "tags": ["kjsce", "academics", "programmes"],
+      "active": true
+    },
+    {
+      "type": "url",
+      "url": "https://kjsce.somaiya.edu/en/academic-flexibility/",
+      "description": "KJSSE Academic and Curricular Flexibility",
+      "tags": ["kjsce", "academics", "curriculum", "credits"],
+      "active": true
+    },
+    {
+      "type": "url",
+      "url": "https://kjsce.somaiya.edu/en/exam-cell/",
+      "description": "KJSSE Exam Cell and Assessment Guidelines",
+      "tags": ["kjsce", "academics", "exams", "calendar"],
+      "active": true
+    },
+    {
+      "type": "url",
+      "url": "https://kjsce.somaiya.edu/en/documents/",
+      "description": "KJSSE Academic Documents, Rules, and Exam Timetables",
+      "tags": ["kjsce", "academics", "documents", "calendar"],
+      "active": true
+    },
+    {
+      "type": "url",
+      "url": "https://kjsce.somaiya.edu/en/placement/overview",
+      "description": "KJSSE Placements Cell Overview and Recruiters",
+      "tags": ["kjsce", "placements", "careers"],
+      "active": true
     },
     {
       "type": "url",
       "url": "https://scholarships.somaiya.edu/en/",
-      "description": "Scholarships and Financial Aid"
+      "description": "Somaiya Scholarships and Financial Aid",
+      "tags": ["svu", "scholarships", "financial_aid"],
+      "active": true
+    },
+    {
+      "type": "url",
+      "url": "https://financialaid.somaiya.edu/en/institutional-scholarships/",
+      "description": "Somaiya Institutional Scholarships",
+      "tags": ["kjsce", "scholarships", "financial_aid"],
+      "active": true
+    },
+    {
+      "type": "url",
+      "url": "https://www.somaiya.edu/en/hostel-housing/",
+      "description": "Somaiya Hostel and Housing Facilities",
+      "tags": ["svu", "hostel", "accommodation"],
+      "active": true
     },
     {
       "type": "pdf_file",
       "path": "data/raw_docs/Admission-Committee.pdf",
-      "description": "Authoritative local document"
+      "description": "Admission Committee Composition — Authoritative local document",
+      "tags": ["svu", "committees", "admissions"],
+      "active": true
     },
     {
       "type": "pdf_file",
       "path": "data/raw_docs/Finance-Committee.pdf",
-      "description": "Authoritative local document"
+      "description": "Finance Committee Composition — Authoritative local document",
+      "tags": ["svu", "committees", "finance"],
+      "active": true
     },
     {
       "type": "pdf_file",
       "path": "data/raw_docs/Grievance-Redressal-Committee.pdf",
-      "description": "Authoritative local document"
+      "description": "Grievance Redressal Committee — Authoritative local document",
+      "tags": ["svu", "committees", "grievance"],
+      "active": true
     },
     {
       "type": "pdf_file",
       "path": "data/raw_docs/SVU+Brochure conv conv.pdf",
-      "description": "Authoritative local document"
+      "description": "Somaiya Vidyavihar University Brochure — Authoritative local document",
+      "tags": ["svu", "brochure", "programmes"],
+      "active": true
     }
   ]
 }
