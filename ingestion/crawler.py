@@ -465,6 +465,15 @@ _MODAL_STRIP_JS: str = """
     }
 })();
 """
+_EXPAND_TABS_JS = """
+document.querySelectorAll('.tab-pane, .collapse, [role="tabpanel"], [hidden]').forEach(el => {
+    el.removeAttribute('hidden');
+    el.style.display = 'block';
+    el.style.visibility = 'visible';
+    el.style.opacity = '1';
+    el.classList.add('show', 'active');
+});
+"""
 
 
 async def crawl_urls(urls: list[str]) -> CrawlResultBundle:
@@ -533,13 +542,14 @@ async def crawl_urls(urls: list[str]) -> CrawlResultBundle:
                 include_external=False,
                 max_pages=_MAX_PAGES_PER_URL,
             )
+            
 
             config = CrawlerRunConfig(
                 deep_crawl_strategy=deep_strategy,
                 markdown_generator=md_generator,
                 excluded_tags=_EXCLUDED_TAGS,
                 page_timeout=_PAGE_TIMEOUT_MS,
-                js_code=_MODAL_STRIP_JS,
+                js_code=f"{_MODAL_STRIP_JS}\n{_EXPAND_TABS_JS}",
                 remove_overlay_elements=True,
                 remove_consent_popups=True,
                 verbose=False,
